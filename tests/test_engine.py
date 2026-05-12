@@ -233,3 +233,41 @@ def test_setup_model_respects_pretrained_arg_for_pt_models(monkeypatch, pretrain
 
     assert captured["cfg"] == checkpoint_model.yaml, "Checkpoint config was not used"
     assert captured["weights"] is (checkpoint_model if uses_weights else None), "Unexpected weights loaded"
+
+
+def test_check_amp_disables_npu_without_cuda_probe(monkeypatch):
+    """Test AMP checks disable NPU without calling CUDA-only device APIs."""
+    from ultralytics.utils.checks import check_amp
+
+    class FakeModel:
+        def parameters(self):
+            return iter([SimpleNamespace(device=SimpleNamespace(type="npu"))])
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_name",
+        lambda *_: (_ for _ in ()).throw(AssertionError("CUDA should not be queried for NPU")),
+    )
+
+    assert check_amp(FakeModel()) is False
+
+
+def test_trainer_npu_memory_helpers(monkeypatch):
+    """Test trainer memory helpers use torch.npu APIs for NPU devices."""
+    calls = {"empty_cache": 0}
+
+    fake_npu = SimpleNamespace(
+        memory_reserved=lambda *_: 2 * 2**30,
+        get_device_properties=lambda *_: SimpleNamespace(total_memory=8 * 2**30),
+        empty_cache=lambda: calls.__setitem__("empty_cache", calls["empty_cache"] + 1),
+    )
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+
+    trainer = object.__new__(BaseTrainer)
+    trainer.device = SimpleNamespace(type="npu", index=0)
+
+    assert trainer._get_memory() == 2
+    assert trainer._get_memory(fraction=True) == 0.25
+
+    trainer._clear_memory()
+    assert calls["empty_cache"] == 1

@@ -19,12 +19,12 @@ class Profile(contextlib.ContextDecorator):
     """Ultralytics Profile class for timing code execution.
 
     Use as a decorator with @Profile() or as a context manager with 'with Profile():'. Provides accurate timing
-    measurements with CUDA synchronization support for GPU operations.
+    measurements with accelerator synchronization support for GPU/NPU operations.
 
     Attributes:
         t (float): Accumulated time in seconds.
         device (torch.device): Device used for model inference.
-        cuda (bool): Whether CUDA is being used for timing synchronization.
+        cuda (bool): Whether an accelerator is being used for timing synchronization.
 
     Examples:
         Use as a context manager to time code execution
@@ -43,11 +43,11 @@ class Profile(contextlib.ContextDecorator):
 
         Args:
             t (float): Initial accumulated time in seconds.
-            device (torch.device, optional): Device used for model inference to enable CUDA synchronization.
+            device (torch.device, optional): Device used for model inference to enable accelerator synchronization.
         """
         self.t = t
         self.device = device
-        self.cuda = bool(device and str(device).startswith("cuda"))
+        self.cuda = bool(device and str(device).startswith(("cuda", "npu")))
 
     def __enter__(self):
         """Start timing."""
@@ -64,9 +64,12 @@ class Profile(contextlib.ContextDecorator):
         return f"Elapsed time is {self.t} s"
 
     def time(self):
-        """Get current time with CUDA synchronization if applicable."""
+        """Get current time with accelerator synchronization if applicable."""
         if self.cuda:
-            torch.cuda.synchronize(self.device)
+            if str(self.device).startswith("npu") and hasattr(torch, "npu"):
+                torch.npu.synchronize()
+            else:
+                torch.cuda.synchronize(self.device)
         return time.perf_counter()
 
 

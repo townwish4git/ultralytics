@@ -262,6 +262,8 @@ def time_sync():
     """Return PyTorch-accurate time."""
     if torch.cuda.is_available():
         torch.cuda.synchronize()
+    if hasattr(torch, "npu") and torch.npu.is_available():
+        torch.npu.synchronize()
     return time.time()
 
 
@@ -778,20 +780,29 @@ def convert_optimizer_state_dict_to_fp16(state_dict):
 
 @contextmanager
 def cuda_memory_usage(device=None):
-    """Monitor and manage CUDA memory usage.
+    """Monitor and manage accelerator memory usage.
 
-    This function checks if CUDA is available and, if so, empties the CUDA cache to free up unused memory. It then
+    This function checks if CUDA or NPU is available and, if so, empties the device cache to free up unused memory. It then
     yields a dictionary containing memory usage information, which can be updated by the caller. Finally, it updates the
-    dictionary with the amount of memory reserved by CUDA on the specified device.
+    dictionary with the amount of memory reserved by the accelerator on the specified device.
 
     Args:
-        device (torch.device, optional): The CUDA device to query memory usage for.
+        device (torch.device, optional): The accelerator device to query memory usage for.
 
     Yields:
         (dict): A dictionary with a key 'memory' initialized to 0, which will be updated with the reserved memory.
     """
     cuda_info = dict(memory=0)
-    if torch.cuda.is_available():
+    if device is not None and getattr(device, "type", None) == "npu" and hasattr(torch, "npu"):
+        torch.npu.empty_cache()
+        try:
+            yield cuda_info
+        finally:
+            try:
+                cuda_info["memory"] = torch.npu.memory_reserved(device)
+            except TypeError:
+                cuda_info["memory"] = torch.npu.memory_reserved()
+    elif torch.cuda.is_available():
         torch.cuda.empty_cache()
         try:
             yield cuda_info

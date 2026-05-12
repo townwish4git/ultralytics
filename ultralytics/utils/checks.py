@@ -864,8 +864,8 @@ def check_amp(model):
 
     device = next(model.parameters()).device  # get model device
     prefix = colorstr("AMP: ")
-    if device.type in {"cpu", "mps"}:
-        return False  # AMP only used on CUDA devices
+    if device.type in {"cpu", "mps", "npu"}:
+        return False  # AMP checks only support CUDA devices
     else:
         # GPUs that have issues with AMP
         pattern = re.compile(
