@@ -550,6 +550,81 @@ def test_utils_torchutils():
     time_sync()
 
 
+def test_memory_usage_uses_npu_without_cuda_probe(monkeypatch):
+    """Test memory usage helper uses NPU cache/memory APIs without CUDA cache calls."""
+    from types import SimpleNamespace
+
+    from ultralytics.utils.torch_utils import memory_usage
+
+    calls = {"empty_cache": 0}
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: (_ for _ in ()).throw(AssertionError("CUDA cache used")))
+    monkeypatch.setattr(
+        torch,
+        "npu",
+        SimpleNamespace(
+            empty_cache=lambda: calls.__setitem__("empty_cache", calls["empty_cache"] + 1),
+            memory_reserved=lambda *_: 123,
+        ),
+        raising=False,
+    )
+
+    with memory_usage(SimpleNamespace(type="npu")) as info:
+        assert info["memory"] == 0
+
+    assert info["memory"] == 123
+    assert calls["empty_cache"] == 1
+
+
+def test_time_sync_uses_requested_npu_without_cuda_probe(monkeypatch):
+    """Test time_sync(device) synchronizes only the requested NPU device type."""
+    from types import SimpleNamespace
+
+    from ultralytics.utils.torch_utils import time_sync
+
+    calls = {"sync": 0}
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *_: (_ for _ in ()).throw(AssertionError("CUDA sync used")))
+    monkeypatch.setattr(
+        torch,
+        "npu",
+        SimpleNamespace(synchronize=lambda: calls.__setitem__("sync", calls["sync"] + 1)),
+        raising=False,
+    )
+
+    time_sync(SimpleNamespace(type="npu"))
+
+    assert calls["sync"] == 1
+
+
+def test_profile_ops_cpu_does_not_clear_cuda_cache(monkeypatch):
+    """Test CPU profiling does not call CUDA cache helpers."""
+    from ultralytics.utils.torch_utils import profile_ops
+
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: (_ for _ in ()).throw(AssertionError("CUDA cache used")))
+
+    profile_ops(torch.ones(1, 3, 8, 8), [torch.nn.Identity()], n=1, device=torch.device("cpu"))
+
+
+def test_autobatch_npu_returns_default_without_cuda_probe(monkeypatch):
+    """Test NPU AutoBatch safely returns the default batch size without CUDA memory probes."""
+    from types import SimpleNamespace
+
+    from ultralytics.utils.autobatch import autobatch
+
+    class FakeModel:
+        yaml = {}
+
+        def parameters(self):
+            return iter([SimpleNamespace(device=SimpleNamespace(type="npu"))])
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda *_: (_ for _ in ()).throw(AssertionError("CUDA properties used")),
+    )
+
+    assert autobatch(FakeModel(), batch_size=4) == 4
+
+
 def test_utils_ops():
     """Test utility operations for coordinate transformations and normalizations."""
     from ultralytics.utils.ops import (

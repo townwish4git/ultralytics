@@ -271,3 +271,13 @@ def test_trainer_npu_memory_helpers(monkeypatch):
 
     trainer._clear_memory()
     assert calls["empty_cache"] == 1
+
+
+def test_trainer_detects_npu_oom():
+    """Test trainer recognizes NPU OOM errors without relying on CUDA exception types."""
+    trainer = object.__new__(BaseTrainer)
+    trainer.device = SimpleNamespace(type="npu")
+
+    assert trainer._is_oom_error(RuntimeError("NPU out of memory"))
+    assert trainer._is_oom_error(RuntimeError("ACL OOM while allocating tensor"))
+    assert not trainer._is_oom_error(RuntimeError("NPU internal compiler error"))

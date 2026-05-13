@@ -255,6 +255,7 @@ class BaseTrainer:
 
     def _setup_ddp(self):
         """Initialize and set the DistributedDataParallel parameters for training."""
+        # TODO: Add NPU DDP support with torch_npu/HCCL once the supported launch and backend contract is verified.
         torch.cuda.set_device(RANK)
         self.device = torch.device("cuda", RANK)
         os.environ["TORCH_NCCL_BLOCKING_WAIT"] = "1"  # set to enforce timeout
@@ -455,14 +456,16 @@ class BaseTrainer:
 
                     # Backward
                     self.scaler.scale(self.loss).backward()
-                except torch.cuda.OutOfMemoryError:
+                except Exception as e:
+                    if not self._is_oom_error(e):
+                        raise
                     if epoch > self.start_epoch or self._oom_retries >= 3 or RANK != -1:
                         raise  # only auto-reduce during first epoch on single GPU, max 3 retries
                     self._oom_retries += 1
                     old_batch = self.batch_size
                     self.args.batch = self.batch_size = max(self.batch_size // 2, 1)
                     LOGGER.warning(
-                        f"CUDA out of memory with batch={old_batch}. "
+                        f"{self.device.type.upper()} out of memory with batch={old_batch}. "
                         f"Reducing to batch={self.batch_size} and retrying ({self._oom_retries}/3)."
                     )
                     batch = loss = preds = None
@@ -631,6 +634,16 @@ class BaseTrainer:
             torch.npu.empty_cache()
         else:
             torch.cuda.empty_cache()
+
+    def _is_oom_error(self, e: Exception) -> bool:
+        """Return True if an exception is an out-of-memory error for the active training device."""
+        if isinstance(e, torch.cuda.OutOfMemoryError):
+            return True
+        if self.device.type == "npu":
+            # TODO: Replace message matching with a torch_npu-specific OOM exception if one is exposed consistently.
+            msg = str(e).lower()
+            return "out of memory" in msg or "oom" in msg
+        return False
 
     def read_results_csv(self):
         """Read results.csv into a dictionary using polars."""

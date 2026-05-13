@@ -864,7 +864,11 @@ def check_amp(model):
 
     device = next(model.parameters()).device  # get model device
     prefix = colorstr("AMP: ")
-    if device.type in {"cpu", "mps", "npu"}:
+    if device.type == "npu":
+        # TODO: Implement torch_npu AMP validation instead of disabling AMP checks for NPU. torch_npu supports mixed
+        # precision, but this check currently relies on CUDA-specific device probes and reference inference behavior.
+        return False
+    if device.type in {"cpu", "mps"}:
         return False  # AMP checks only support CUDA devices
     else:
         # GPUs that have issues with AMP
