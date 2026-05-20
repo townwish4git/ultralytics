@@ -94,6 +94,8 @@ When `device` is omitted, keep Ultralytics' accelerator auto-selection behavior:
 
 This is intentionally different from raw PyTorch, where tensors default to CPU.
 
+Automatic NPU probing is best-effort. If `torch_npu` import or `torch.npu.is_available()` raises `ImportError`, `OSError`, `RuntimeError`, or another native-extension error, omitted `device` selection must ignore NPU and continue to MPS/CPU instead of breaking CPU/CUDA users.
+
 ## Implementation Map
 
 ### Device Selection
@@ -104,6 +106,7 @@ Modify `ultralytics/utils/torch_utils.py`.
 
 - parse `npu` and `npu:0`;
 - import `torch_npu` before using `torch.npu`;
+- fail clearly if `torch_npu` is installed but cannot be imported because the local CANN, driver, ABI, or wheel combination is broken;
 - validate that `torch.npu` exists;
 - validate `torch.npu.is_available()`;
 - validate `torch.npu.device_count()`;
@@ -150,6 +153,8 @@ NPU must not simply return `False` from `check_amp()`. Instead:
 - run a real minimal NPU AMP validation using `torch.amp.autocast("npu", enabled=True)`;
 - use `torch.amp.GradScaler("npu", enabled=...)` when PyTorch version supports the device-type argument;
 - if NPU AMP validation fails, return `False` and log the reason.
+
+Training setup must not construct `torch.amp.GradScaler("npu", enabled=False)` after AMP has already been downgraded. If NPU AMP is disabled, use the existing disabled scaler path. If `torch.amp.GradScaler("npu", enabled=True)` fails during setup despite validation, log the reason, set `amp=False`, and create a disabled non-NPU scaler so training setup does not crash after partial initialization.
 
 The validation should be lightweight. It should not rely on CUDA-only device probes or CUDA reference inference. A suitable first implementation is:
 
@@ -253,6 +258,8 @@ Required export design:
 - DLA remains NVIDIA Jetson-only;
 - `optimize=True` CPU-only rules remain unchanged.
 
+For explicit `device=npu`, unsupported export formats must be rejected using the raw requested device string before `select_device()`, `model.to(device)`, or dummy input creation. This ensures a machine without Ascend hardware still reports the format boundary, not a misleading `torch_npu` installation or availability error.
+
 Export tests must cover at least one successful `device=npu` export path and one clear CUDA-only rejection path.
 
 Export behavior matrix:
@@ -260,8 +267,8 @@ Export behavior matrix:
 | Format | `device=npu` behavior |
 | --- | --- |
 | `torchscript` | Attempt NPU export if supported by the local `torch_npu`; otherwise fail or fall back with explicit logging. |
-| `onnx` | Accept `device=npu`; if PyTorch ONNX export requires CPU for the path, move deliberately and log the device transition. |
-| `openvino`, `coreml`, `saved_model`, `pb`, `tflite`, `edgetpu`, `mnn`, `ncnn`, `rknn`, `executorch`, `axelera` | Preserve existing backend semantics; do not imply Ascend NPU runtime support. |
+| `onnx` | Accept `device=npu`, then deliberately switch to CPU export with a warning to avoid unsupported `torch_npu` ONNX paths. |
+| `openvino`, `coreml`, `saved_model`, `pb`, `tflite`, `edgetpu`, `mnn`, `ncnn`, `rknn`, `executorch`, `axelera`, `paddle` | Reject `device=npu` before moving model or inputs to NPU; use `device=cpu` for these export chains. |
 | `engine` / TensorRT | Reject `device=npu` clearly because TensorRT is NVIDIA CUDA-only. |
 | DLA | Keep NVIDIA Jetson-only. |
 
@@ -288,6 +295,8 @@ Modify `ultralytics/utils/checks.py` and add small helpers in `ultralytics/utils
 - NPU device name;
 - `torch_npu` version if available;
 - CANN/driver information only if available through stable APIs.
+
+`collect_system_info()` should first attempt `import torch_npu`, because a fresh process may not have `torch.npu` attached until the package is imported. If `torch_npu` import or `torch.npu` probing raises a native-extension error, keep NPU fields `None` and do not fail system reporting for CPU/CUDA users.
 
 Do not make NPU reporting mandatory for CPU/CUDA users.
 
@@ -348,19 +357,33 @@ Implementation is complete when:
 - real NPU tests pass on Ascend hardware and skip elsewhere;
 - normal CI passes without Ascend hardware.
 
-## Known Gaps In Current Workspace
+## Current Workspace Status
 
-As of this design iteration, current code has partial NPU support but is not complete:
+Current code has partial NPU support but is not complete. This iteration addresses:
+
+- local NPU AMP smoke validation instead of unconditional `False`;
+- NPU AutoBatch memory inspection and profile-based fitting;
+- ONNX Runtime and Paddle CUDA checks constrained to `device.type == "cuda"`;
+- `AutoBackend` CPU fallback for NPU with unsupported third-party runtime formats;
+- TensorRT export rejection for `device=npu`;
+- `collect_system_info()` NPU fields;
+- fresh-process `collect_system_info()` attempts `import torch_npu` before checking `torch.npu`;
+- omitted-device auto-selection honors CUDA > NPU > MPS > CPU;
+- NPU device logging uses `get_npu_info()` fallback instead of assuming `torch.npu.get_device_name()`;
+- ONNX simplify dependencies and Paddle export dependencies are selected from the requested device type, not host CUDA availability;
+- NPU OOM detection avoids broad substring matching such as matching `boom`;
+- unsupported NPU runtime formats fail clearly instead of silently falling back to CPU;
+- NPU export formats outside TorchScript/ONNX fail clearly before model/input tensors move to NPU;
+- ONNX export with `device=npu` performs an explicit logged CPU transition before dummy input/model creation;
+- unsupported multi-NPU device strings include an explicit out-of-scope message;
+- explicit `device=npu` distinguishes `torch_npu` missing, `torch.npu` missing after import, and NPU unavailable;
+- NPU branches in `time_sync()`, `Profile`, `memory_usage()`, and trainer memory helpers;
+- real-hardware `tests/test_npu.py` with module-level skip when Ascend NPU is unavailable.
+
+Remaining gaps:
 
 - `select_device()` supports `npu` / `npu:0`, but error handling should still be reviewed for all invalid spellings.
-- `time_sync()`, `Profile`, `memory_usage()`, and trainer memory helpers have NPU branches.
-- NPU AMP validation needs to use a local NPU AMP smoke test rather than returning `False`.
-- NPU AutoBatch needs real NPU memory inspection and profile-based fitting instead of unconditional default batch size.
-- ONNX Runtime and Paddle backend CUDA detection must check `device.type == "cuda"`, not merely `device.type != "cpu"`.
-- `AutoBackend` must not pass NPU into unsupported third-party runtime backends as if it were CUDA.
-- TensorRT export must reject `device=npu` before entering TensorRT-specific logic.
-- `collect_system_info()` and related environment reporting still need NPU fields.
-- Dedicated real-hardware `tests/test_npu.py` does not exist yet.
+- Real Ascend hardware verification is still required for train, predict, export, AMP, and AutoBatch.
 
 ## Iteration Rules
 

@@ -1,6 +1,7 @@
 # Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
 
 import sys
+import builtins
 from types import SimpleNamespace
 from unittest import mock
 
@@ -29,6 +30,184 @@ def test_export():
     assert test_func in exporter.callbacks["on_export_start"], "on_export_start callback not registered"
     f = exporter(model=YOLO("yolo26n.yaml").model)
     YOLO(f)(SOURCE)  # exported model inference
+
+
+def test_tensorrt_export_rejects_npu_device():
+    """Test TensorRT export fails clearly for NPU because TensorRT is CUDA-only."""
+    exporter = Exporter(overrides={"format": "engine", "device": "npu"})
+
+    with pytest.raises(ValueError, match="CUDA-only"):
+        exporter(model=SimpleNamespace())
+
+
+def test_non_torchscript_onnx_export_rejects_npu_device(monkeypatch):
+    """Test unsupported NPU export formats fail before moving model or inputs to NPU."""
+    exporter = Exporter(overrides={"format": "paddle", "device": "npu"})
+    monkeypatch.setattr(
+        "ultralytics.engine.exporter.select_device",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("select_device should not run")),
+    )
+
+    with pytest.raises(ValueError, match="(?i)paddle.*does not support device='npu'"):
+        exporter(model=SimpleNamespace(task="detect"))
+
+
+def test_onnx_export_simplify_uses_cpu_runtime_for_npu_device(monkeypatch):
+    """Test ONNX simplify dependencies do not request onnxruntime-gpu for NPU export."""
+    exporter = Exporter(overrides={"format": "onnx", "simplify": True})
+    exporter.device = SimpleNamespace(type="npu")
+    exporter.args.nms = False
+    exporter.args.opset = 12
+    exporter.model = SimpleNamespace(task="detect")
+    exporter.file = ASSETS / "dummy.pt"
+
+    captured = {}
+
+    def fake_check_requirements(requirements, *args, **kwargs):
+        captured["requirements"] = requirements
+        raise RuntimeError("stop after requirements")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr("ultralytics.engine.exporter.check_requirements", fake_check_requirements)
+
+    with pytest.raises(RuntimeError, match="stop after requirements"):
+        exporter.export_onnx()
+
+    assert "onnxruntime" in captured["requirements"]
+    assert "onnxruntime-gpu" not in captured["requirements"]
+
+
+def test_onnx_export_npu_request_moves_to_cpu_before_input_creation(monkeypatch):
+    """Test ONNX export with device=npu deliberately switches to CPU before building dummy input."""
+    exporter = Exporter(overrides={"format": "onnx", "device": "npu"})
+    model = SimpleNamespace(
+        task="detect",
+        names={0: "class0"},
+        yaml={"channels": 3},
+        stride=torch.tensor([32]),
+    )
+    captured = {}
+
+    class FakeZeros:
+        def to(self, device):
+            captured["device"] = device
+            raise RuntimeError("stop after input device")
+
+    monkeypatch.setattr(
+        "ultralytics.engine.exporter.select_device",
+        lambda *_args, **_kwargs: SimpleNamespace(type="npu"),
+    )
+    monkeypatch.setattr(torch, "zeros", lambda *args, **kwargs: FakeZeros())
+
+    with pytest.raises(RuntimeError, match="stop after input device"):
+        exporter(model=model)
+
+    assert captured["device"] == torch.device("cpu")
+
+
+def test_paddle_export_uses_cpu_package_for_npu_input(monkeypatch, tmp_path):
+    """Test Paddle export does not request paddlepaddle-gpu when the example tensor is on NPU."""
+    from ultralytics.utils.export import paddle as paddle_export
+
+    captured = {}
+
+    class FakeTensor:
+        device = SimpleNamespace(type="npu")
+
+    def fake_check_requirements(requirements, *args, **kwargs):
+        captured["requirements"] = requirements
+        raise RuntimeError("stop after requirements")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(paddle_export, "check_requirements", fake_check_requirements, raising=False)
+
+    with pytest.raises(RuntimeError, match="stop after requirements"):
+        paddle_export.torch2paddle(SimpleNamespace(), FakeTensor(), tmp_path)
+
+    assert "paddlepaddle-gpu>=3.0.0,<3.3.0" not in captured["requirements"]
+    assert any(str(req).startswith("paddlepaddle") for req in captured["requirements"])
+
+
+def test_select_device_defaults_to_mps_when_cuda_and_npu_unavailable(monkeypatch):
+    """Test omitted device keeps the documented CUDA > NPU > MPS > CPU selection order."""
+    from ultralytics.utils import torch_utils
+
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "torch_npu":
+            raise ImportError(name)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True, raising=False)
+    monkeypatch.setattr(torch_utils, "TORCH_2_0", True)
+
+    assert torch_utils.select_device("", verbose=False) == torch.device("mps")
+
+
+def test_select_device_auto_ignores_broken_torch_npu(monkeypatch):
+    """Test automatic device probing ignores broken torch_npu installs for CPU/CUDA users."""
+    from ultralytics.utils import torch_utils
+
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "torch_npu":
+            raise OSError("CANN library mismatch")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False, raising=False)
+
+    assert torch_utils.select_device("", verbose=False) == torch.device("cpu")
+
+
+def test_select_device_npu_tolerates_missing_get_device_name(monkeypatch):
+    """Test NPU selection logs through helper fallback when get_device_name is unavailable."""
+    from ultralytics.utils import torch_utils
+
+    fake_npu = SimpleNamespace(
+        is_available=lambda: True,
+        device_count=lambda: 1,
+        set_device=lambda *_: None,
+        get_device_properties=lambda *_: SimpleNamespace(name="Ascend 910B"),
+    )
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+    monkeypatch.setattr(torch_utils, "get_npu_info", lambda index=0: "Ascend 910B")
+    monkeypatch.setattr(torch_utils.torch, "device", lambda value: SimpleNamespace(type="npu", index=0))
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace())
+
+    assert torch_utils.select_device("npu", verbose=True).type == "npu"
+
+
+def test_select_device_npu_missing_torch_npu_attribute_has_specific_error(monkeypatch):
+    """Test importing torch_npu without attaching torch.npu produces a distinct error."""
+    from ultralytics.utils import torch_utils
+
+    monkeypatch.delattr(torch, "npu", raising=False)
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace())
+
+    with pytest.raises(ValueError, match="torch.npu is unavailable after importing torch_npu"):
+        torch_utils.select_device("npu", verbose=False)
+
+
+def test_select_device_rejects_multi_npu_with_clear_message(monkeypatch):
+    """Test multi-NPU spellings fail with an explicit scope message."""
+    from ultralytics.utils import torch_utils
+
+    monkeypatch.setattr(
+        torch,
+        "npu",
+        SimpleNamespace(is_available=lambda: True, device_count=lambda: 2),
+        raising=False,
+    )
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace())
+
+    with pytest.raises(ValueError, match="Multi-NPU.*not supported"):
+        torch_utils.select_device("npu:0,npu:1", verbose=False)
 
 
 @pytest.mark.parametrize(
@@ -233,3 +412,212 @@ def test_setup_model_respects_pretrained_arg_for_pt_models(monkeypatch, pretrain
 
     assert captured["cfg"] == checkpoint_model.yaml, "Checkpoint config was not used"
     assert captured["weights"] is (checkpoint_model if uses_weights else None), "Unexpected weights loaded"
+
+
+def test_check_amp_uses_npu_validation_without_cuda_probe(monkeypatch):
+    """Test AMP checks use the NPU validation path without calling CUDA-only device APIs."""
+    from ultralytics.utils.checks import check_amp
+
+    class FakeModel:
+        def parameters(self):
+            return iter([SimpleNamespace(device=SimpleNamespace(type="npu"))])
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_name",
+        lambda *_: (_ for _ in ()).throw(AssertionError("CUDA should not be queried for NPU")),
+    )
+    monkeypatch.setattr("ultralytics.utils.checks._check_amp_npu", lambda *_: True, raising=False)
+
+    assert check_amp(FakeModel()) is True
+
+
+def test_trainer_npu_memory_helpers(monkeypatch):
+    """Test trainer memory helpers use torch.npu APIs for NPU devices."""
+    calls = {"empty_cache": 0}
+
+    fake_npu = SimpleNamespace(
+        memory_reserved=lambda *_: 2 * 2**30,
+        get_device_properties=lambda *_: SimpleNamespace(total_memory=8 * 2**30),
+        empty_cache=lambda: calls.__setitem__("empty_cache", calls["empty_cache"] + 1),
+    )
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+
+    trainer = object.__new__(BaseTrainer)
+    trainer.device = SimpleNamespace(type="npu", index=0)
+
+    assert trainer._get_memory() == 2
+    assert trainer._get_memory(fraction=True) == 0.25
+
+    trainer._clear_memory()
+    assert calls["empty_cache"] == 1
+
+
+def test_trainer_disabled_npu_amp_uses_safe_grad_scaler(monkeypatch):
+    """Test disabled NPU AMP does not construct a disabled NPU GradScaler."""
+    from ultralytics.engine import trainer as trainer_module
+
+    calls = []
+
+    class DummyScaler:
+        pass
+
+    def fake_grad_scaler(device, enabled=True):
+        calls.append((device, enabled))
+        if device == "npu":
+            raise RuntimeError("NPU scaler unsupported")
+        return DummyScaler()
+
+    monkeypatch.setattr(trainer_module, "TORCH_2_4", True)
+    monkeypatch.setattr(torch.amp, "GradScaler", fake_grad_scaler)
+
+    trainer = object.__new__(BaseTrainer)
+    trainer.device = SimpleNamespace(type="npu")
+    trainer.amp = False
+
+    assert isinstance(trainer._get_grad_scaler(), DummyScaler)
+    assert calls == [("cuda", False)]
+    assert trainer.amp is False
+
+
+def test_trainer_npu_amp_scaler_failure_disables_amp(monkeypatch):
+    """Test NPU GradScaler construction failures downgrade AMP instead of crashing setup."""
+    from ultralytics.engine import trainer as trainer_module
+
+    calls = []
+
+    class DummyScaler:
+        pass
+
+    def fake_grad_scaler(device, enabled=True):
+        calls.append((device, enabled))
+        if device == "npu":
+            raise RuntimeError("NPU scaler unsupported")
+        return DummyScaler()
+
+    monkeypatch.setattr(trainer_module, "TORCH_2_4", True)
+    monkeypatch.setattr(torch.amp, "GradScaler", fake_grad_scaler)
+
+    trainer = object.__new__(BaseTrainer)
+    trainer.device = SimpleNamespace(type="npu")
+    trainer.amp = True
+
+    assert isinstance(trainer._get_grad_scaler(), DummyScaler)
+    assert calls == [("npu", True), ("cuda", False)]
+    assert trainer.amp is False
+
+
+def test_trainer_detects_npu_oom():
+    """Test trainer recognizes NPU OOM errors without relying on CUDA exception types."""
+    trainer = object.__new__(BaseTrainer)
+    trainer.device = SimpleNamespace(type="npu")
+
+    assert trainer._is_oom_error(RuntimeError("NPU out of memory"))
+    assert trainer._is_oom_error(RuntimeError("ACL OOM while allocating tensor"))
+    assert not trainer._is_oom_error(RuntimeError("NPU internal compiler error"))
+    assert not trainer._is_oom_error(RuntimeError("NPU compiler boom"))
+
+
+def test_autobackend_rejects_unsupported_npu_backend(monkeypatch):
+    """Test third-party backends fail clearly when explicitly requested on NPU."""
+    from ultralytics.nn.autobackend import AutoBackend
+
+    class DummyBackend:
+        def __init__(self, _model, device, fp16):
+            self.device = device
+            self.fp16 = fp16
+            self.names = {0: "class0"}
+            self.task = "detect"
+            self.stride = 32
+
+    monkeypatch.setattr(AutoBackend, "_model_type", staticmethod(lambda *_args, **_kwargs: "onnx"))
+    monkeypatch.setattr(AutoBackend, "_BACKEND_MAP", {"onnx": DummyBackend})
+
+    with pytest.raises(ValueError, match="does not support Ascend NPU"):
+        AutoBackend("model.onnx", device=SimpleNamespace(type="npu", index=0))
+
+
+def test_collect_system_info_reports_npu(monkeypatch):
+    """Test system info includes Ascend NPU fields when torch.npu is available."""
+    from ultralytics.utils import checks
+
+    monkeypatch.setattr(checks, "check_yolo", lambda *args, **kwargs: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(
+        torch,
+        "npu",
+        SimpleNamespace(
+            is_available=lambda: True,
+            device_count=lambda: 1,
+            get_device_name=lambda index=0: "Ascend 910B",
+        ),
+        raising=False,
+    )
+    monkeypatch.setattr(checks.metadata, "version", lambda name: "2.5.1" if name == "torch_npu" else "0.0.0")
+    monkeypatch.setattr(checks, "parse_requirements", lambda package: [])
+
+    info = checks.collect_system_info()
+
+    assert info["NPU"] == "Ascend 910B"
+    assert info["NPU count"] == 1
+    assert info["torch_npu"] == "2.5.1"
+
+
+def test_collect_system_info_imports_torch_npu_before_checking_npu(monkeypatch):
+    """Test system info can report NPU in a fresh process where importing torch_npu attaches torch.npu."""
+    import builtins
+
+    from ultralytics.utils import checks
+
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "torch_npu":
+            monkeypatch.setattr(
+                torch,
+                "npu",
+                SimpleNamespace(
+                    is_available=lambda: True,
+                    device_count=lambda: 1,
+                    get_device_name=lambda index=0: "Ascend 910B",
+                ),
+                raising=False,
+            )
+            return SimpleNamespace(__version__="2.5.1")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.delattr(torch, "npu", raising=False)
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    monkeypatch.setattr(checks, "check_yolo", lambda *args, **kwargs: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(checks.metadata, "version", lambda name: "2.5.1" if name == "torch_npu" else "0.0.0")
+    monkeypatch.setattr(checks, "parse_requirements", lambda package: [])
+
+    info = checks.collect_system_info()
+
+    assert info["NPU"] == "Ascend 910B"
+    assert info["NPU count"] == 1
+
+
+def test_collect_system_info_ignores_broken_torch_npu_import(monkeypatch):
+    """Test system info does not fail CPU/CUDA users when torch_npu import is broken."""
+    from ultralytics.utils import checks
+
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "torch_npu":
+            raise RuntimeError("broken native extension")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    monkeypatch.setattr(checks, "check_yolo", lambda *args, **kwargs: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.delattr(torch, "npu", raising=False)
+    monkeypatch.setattr(checks, "parse_requirements", lambda package: [])
+
+    info = checks.collect_system_info()
+
+    assert info["NPU"] is None
+    assert info["NPU count"] is None
+    assert info["torch_npu"] is None

@@ -40,7 +40,7 @@ class ONNXBackend(BaseBackend):
         Args:
             weight (str | Path): Path to the .onnx model file.
         """
-        cuda = isinstance(self.device, torch.device) and torch.cuda.is_available() and self.device.type != "cpu"
+        cuda = isinstance(self.device, torch.device) and torch.cuda.is_available() and self.device.type == "cuda"
 
         if self.format == "dnn":
             # OpenCV DNN

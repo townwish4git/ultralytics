@@ -7,6 +7,7 @@ from pathlib import Path
 import torch
 
 from ultralytics.utils import ARM64, IS_JETSON, LOGGER, YAML
+from ultralytics.utils.checks import check_requirements
 
 
 def torch2paddle(
@@ -29,12 +30,12 @@ def torch2paddle(
         (str): Path to the exported ``_paddle_model`` directory.
     """
     assert not IS_JETSON, "Jetson Paddle exports not supported yet"
-    from ultralytics.utils.checks import check_requirements
+    cuda = torch.cuda.is_available() and getattr(im.device, "type", None) == "cuda"
 
     check_requirements(
         (
             "paddlepaddle-gpu>=3.0.0,<3.3.0"  # pin <3.3.0 https://github.com/PaddlePaddle/Paddle/issues/77340
-            if torch.cuda.is_available()
+            if cuda
             else "paddlepaddle==3.0.0"  # pin 3.0.0 for ARM64
             if ARM64
             else "paddlepaddle>=3.0.0,<3.3.0",  # pin <3.3.0 https://github.com/PaddlePaddle/Paddle/issues/77340

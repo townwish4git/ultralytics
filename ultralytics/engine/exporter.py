@@ -300,9 +300,18 @@ class Exporter:
 
         # Device
         self.dla = None
+        requested_npu = str(self.args.device).lower().startswith("npu")
         if fmt == "engine" and self.args.device is None:
             LOGGER.warning("TensorRT requires GPU export, automatically assigning device=0")
             self.args.device = "0"
+            requested_npu = False
+        if fmt == "engine" and requested_npu:
+            raise ValueError("TensorRT export is NVIDIA CUDA-only and does not support device='npu'.")
+        if requested_npu and fmt not in {"torchscript", "onnx"}:
+            raise ValueError(
+                f"{fmt.upper()} export does not support device='npu'. "
+                "Ascend NPU export is currently limited to TorchScript and ONNX; use device='cpu' for this format."
+            )
         if fmt == "engine" and "dla" in str(self.args.device):  # convert int/list to str first
             device_str = str(self.args.device)
             self.dla = device_str.rsplit(":", 1)[-1]
@@ -312,6 +321,14 @@ class Exporter:
             LOGGER.warning("Exporting on CPU while CUDA is available, setting device=0 for faster export on GPU.")
             self.args.device = "0"  # update device to "0"
         self.device = select_device("cpu" if self.args.device is None else self.args.device)
+        if self.device.type == "npu" and fmt == "onnx":
+            LOGGER.warning("ONNX export with device='npu' uses CPU export to avoid unsupported torch_npu ONNX paths.")
+            self.device = torch.device("cpu")
+        if self.device.type == "npu" and fmt not in {"torchscript", "onnx"}:
+            raise ValueError(
+                f"{fmt.upper()} export does not support device='npu'. "
+                "Ascend NPU export is currently limited to TorchScript and ONNX; use device='cpu' for this format."
+            )
 
         # Argument compatibility checks
         fmt_keys = dict(zip(fmts_dict["Argument"], fmts_dict["Arguments"]))[fmt]
@@ -374,7 +391,9 @@ class Exporter:
         self.imgsz = check_imgsz(self.args.imgsz, stride=model.stride, min_dim=2)  # check image size
         if self.args.optimize:
             assert fmt != "ncnn", "optimize=True not compatible with format='ncnn', i.e. use optimize=False"
-            assert self.device.type == "cpu", "optimize=True not compatible with cuda devices, i.e. use device='cpu'"
+            assert self.device.type == "cpu", (
+                "optimize=True not compatible with accelerator devices, i.e. use device='cpu'"
+            )
         if fmt == "rknn":
             if not self.args.name:
                 LOGGER.warning(
@@ -609,7 +628,7 @@ class Exporter:
         """Export YOLO model to ONNX format."""
         requirements = ["onnx>=1.12.0,<2.0.0"]
         if self.args.simplify:
-            requirements += ["onnxslim>=0.1.71", "onnxruntime" + ("-gpu" if torch.cuda.is_available() else "")]
+            requirements += ["onnxslim>=0.1.71", "onnxruntime" + ("-gpu" if self.device.type == "cuda" else "")]
         check_requirements(requirements)
         import onnx
 

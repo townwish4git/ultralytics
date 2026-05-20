@@ -38,7 +38,9 @@ def check_train_batch_size(
         If 0.0 < batch < 1.0, it's used as the fraction of GPU memory to use.
         Otherwise, a default fraction of 0.6 is used.
     """
-    with autocast(enabled=amp):
+    device = next(model.parameters()).device
+    autocast_device = device.type if device.type in {"cuda", "npu"} else "cuda"
+    with autocast(enabled=amp, device=autocast_device):
         return autobatch(
             deepcopy(model).train(),
             imgsz,
@@ -71,24 +73,59 @@ def autobatch(
     """
     # Check device
     prefix = colorstr("AutoBatch: ")
-    LOGGER.info(f"{prefix}Computing optimal batch size for imgsz={imgsz} at {fraction * 100}% CUDA memory utilization.")
+    LOGGER.info(
+        f"{prefix}Computing optimal batch size for imgsz={imgsz} at {fraction * 100}% accelerator memory utilization."
+    )
     device = next(model.parameters()).device  # get model device
     if device.type in {"cpu", "mps"}:
-        LOGGER.warning(f"{prefix}intended for CUDA devices, using default batch-size {batch_size}")
+        LOGGER.warning(f"{prefix}intended for CUDA/NPU devices, using default batch-size {batch_size}")
         return batch_size
-    if torch.backends.cudnn.benchmark:
+    if device.type == "cuda" and torch.backends.cudnn.benchmark:
         LOGGER.warning(f"{prefix}Requires torch.backends.cudnn.benchmark=False, using default batch-size {batch_size}")
         return batch_size
 
-    # Inspect CUDA memory
+    if device.type == "npu" and (not hasattr(torch, "npu") or not torch.npu.is_available()):
+        LOGGER.warning(f"{prefix}Ascend NPU is not available, using default batch-size {batch_size}")
+        return batch_size
+
+    # Inspect accelerator memory
     gb = 1 << 30  # bytes to GiB (1024 ** 3)
-    d = f"CUDA:{os.getenv('CUDA_VISIBLE_DEVICES', '0').strip()[0]}"  # 'CUDA:0'
-    properties = torch.cuda.get_device_properties(device)  # device properties
+    clear_cache = lambda: None
+    try:
+        if device.type == "npu":
+            d = f"NPU:{device.index or 0}"
+            try:
+                properties = torch.npu.get_device_properties(device)
+            except TypeError:
+                properties = torch.npu.get_device_properties()
+            try:
+                r = torch.npu.memory_reserved(device) / gb
+            except TypeError:
+                r = torch.npu.memory_reserved() / gb
+            try:
+                a = torch.npu.memory_allocated(device) / gb
+            except TypeError:
+                a = torch.npu.memory_allocated() / gb
+            clear_cache = torch.npu.empty_cache
+        else:
+            d = f"CUDA:{os.getenv('CUDA_VISIBLE_DEVICES', '0').strip()[0]}"  # 'CUDA:0'
+            properties = torch.cuda.get_device_properties(device)  # device properties
+            r = torch.cuda.memory_reserved(device) / gb  # GiB reserved
+            a = torch.cuda.memory_allocated(device) / gb  # GiB allocated
+            clear_cache = torch.cuda.empty_cache
+    except Exception as e:
+        LOGGER.warning(
+            f"{prefix}unable to inspect {device.type.upper()} memory ({e}), using default batch-size {batch_size}"
+        )
+        return batch_size
     t = properties.total_memory / gb  # GiB total
-    r = torch.cuda.memory_reserved(device) / gb  # GiB reserved
-    a = torch.cuda.memory_allocated(device) / gb  # GiB allocated
     f = t - (r + a)  # GiB free
-    LOGGER.info(f"{prefix}{d} ({properties.name}) {t:.2f}G total, {r:.2f}G reserved, {a:.2f}G allocated, {f:.2f}G free")
+    name = getattr(properties, "name", None)
+    if name is None and device.type == "npu" and hasattr(torch.npu, "get_device_name"):
+        name = torch.npu.get_device_name(device.index or 0)
+    LOGGER.info(
+        f"{prefix}{d} ({name or 'unknown'}) {t:.2f}G total, {r:.2f}G reserved, {a:.2f}G allocated, {f:.2f}G free"
+    )
 
     # Profile batch sizes
     batch_sizes = [1, 2, 4, 8, 16] if t < 16 else [1, 2, 4, 8, 16, 32, 64]
@@ -128,4 +165,4 @@ def autobatch(
         LOGGER.warning(f"{prefix}error detected: {e},  using default batch-size {batch_size}.")
         return batch_size
     finally:
-        torch.cuda.empty_cache()
+        clear_cache()

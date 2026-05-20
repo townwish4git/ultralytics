@@ -791,12 +791,32 @@ def collect_system_info():
     import psutil  # scoped as slow import
 
     from ultralytics.utils import ENVIRONMENT  # scope to avoid circular import
-    from ultralytics.utils.torch_utils import get_cpu_info, get_gpu_info
+    from ultralytics.utils.torch_utils import get_cpu_info, get_gpu_info, get_npu_info
 
     gib = 1 << 30  # bytes per GiB
     cuda = torch.cuda.is_available()
+    try:
+        import torch_npu  # noqa
+    except Exception:
+        torch_npu = None
+    try:
+        npu = bool(torch_npu and hasattr(torch, "npu") and torch.npu.is_available())
+    except Exception:
+        npu = False
     check_yolo()
     total, _, free = shutil.disk_usage("/")
+    try:
+        torch_npu_version = metadata.version("torch_npu") if npu else None
+    except metadata.PackageNotFoundError:
+        try:
+            torch_npu_version = metadata.version("torch-npu") if npu else None
+        except metadata.PackageNotFoundError:
+            torch_npu_version = None
+    try:
+        npu_name = get_npu_info(index=0) if npu else None
+        npu_count = torch.npu.device_count() if npu else None
+    except Exception:
+        npu_name, npu_count = None, None
 
     info_dict = {
         "OS": platform.platform(),
@@ -811,6 +831,9 @@ def collect_system_info():
         "GPU": get_gpu_info(index=0) if cuda else None,
         "GPU count": torch.cuda.device_count() if cuda else None,
         "CUDA": torch.version.cuda if cuda else None,
+        "NPU": npu_name,
+        "NPU count": npu_count,
+        "torch_npu": torch_npu_version,
     }
     LOGGER.info("\n" + "\n".join(f"{k:<23}{v}" for k, v in info_dict.items()) + "\n")
 
@@ -842,6 +865,39 @@ def collect_system_info():
     return info_dict
 
 
+def _check_amp_npu(device) -> bool:
+    """Validate basic AMP support on Ascend NPU without CUDA-specific probes."""
+    from ultralytics.utils.torch_utils import autocast
+
+    prefix = colorstr("AMP: ")
+    if not hasattr(torch, "npu") or not torch.npu.is_available():
+        LOGGER.warning(f"{prefix}NPU checks failed. Ascend NPU is not available, disabling AMP.")
+        return False
+
+    try:
+        LOGGER.info(f"{prefix}running Ascend NPU Automatic Mixed Precision (AMP) checks...")
+        model = torch.nn.Sequential(
+            torch.nn.Conv2d(3, 8, 3, padding=1),
+            torch.nn.SiLU(),
+            torch.nn.Conv2d(8, 3, 1),
+        ).to(device)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.0)
+        x = torch.randn(2, 3, 16, 16, device=device)
+        optimizer.zero_grad(set_to_none=True)
+        scaler = torch.amp.GradScaler("npu", enabled=True)
+        with autocast(enabled=True, device="npu"):
+            loss = model(x).float().mean()
+        scaler.scale(loss).backward()
+        scaler.step(optimizer)
+        scaler.update()
+        torch.npu.synchronize()
+        LOGGER.info(f"{prefix}Ascend NPU checks passed ✅")
+        return True
+    except Exception as e:
+        LOGGER.warning(f"{prefix}Ascend NPU checks failed ({e}), disabling AMP.")
+        return False
+
+
 def check_amp(model):
     """Check the PyTorch Automatic Mixed Precision (AMP) functionality of a YOLO model.
 
@@ -864,8 +920,10 @@ def check_amp(model):
 
     device = next(model.parameters()).device  # get model device
     prefix = colorstr("AMP: ")
+    if device.type == "npu":
+        return _check_amp_npu(device)
     if device.type in {"cpu", "mps"}:
-        return False  # AMP only used on CUDA devices
+        return False  # AMP checks only support CUDA devices
     else:
         # GPUs that have issues with AMP
         pattern = re.compile(

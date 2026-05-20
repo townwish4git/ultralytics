@@ -185,13 +185,19 @@ class AutoBackend(nn.Module):
         fp16 &= format in {"pt", "torchscript", "onnx", "openvino", "engine", "triton"}
 
         # Set device
+        device_type = getattr(device, "type", None)
         if (
             isinstance(device, torch.device)
             and torch.cuda.is_available()
-            and device.type != "cpu"
+            and device_type == "cuda"
             and format not in {"pt", "torchscript", "engine", "onnx", "paddle"}
         ):
             device = torch.device("cpu")
+        elif device_type == "npu" and format not in {"pt", "torchscript"}:
+            raise ValueError(
+                f"model format='{format}' does not support Ascend NPU inference. "
+                "Use a PyTorch/TorchScript model on device='npu' or choose a backend-specific CPU/CUDA device."
+            )
 
         # Select and initialize the appropriate backend
         backend_kwargs = {"device": device, "fp16": fp16}

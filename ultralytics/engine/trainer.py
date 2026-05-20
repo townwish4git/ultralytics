@@ -11,6 +11,7 @@ from __future__ import annotations
 import gc
 import math
 import os
+import re
 import subprocess
 import time
 import warnings
@@ -255,6 +256,7 @@ class BaseTrainer:
 
     def _setup_ddp(self):
         """Initialize and set the DistributedDataParallel parameters for training."""
+        # TODO: Add NPU DDP support with torch_npu/HCCL once the supported launch and backend contract is verified.
         torch.cuda.set_device(RANK)
         self.device = torch.device("cuda", RANK)
         os.environ["TORCH_NCCL_BLOCKING_WAIT"] = "1"  # set to enforce timeout
@@ -332,9 +334,7 @@ class BaseTrainer:
         if RANK > -1 and self.world_size > 1:  # DDP
             dist.broadcast(self.amp.int(), src=0)  # broadcast from rank 0 to all other ranks; gloo errors with boolean
         self.amp = bool(self.amp)  # as boolean
-        self.scaler = (
-            torch.amp.GradScaler("cuda", enabled=self.amp) if TORCH_2_4 else torch.cuda.amp.GradScaler(enabled=self.amp)
-        )
+        self.scaler = self._get_grad_scaler()
         # Check imgsz
         gs = max(int(self.model.stride.max() if hasattr(self.model, "stride") else 32), 32)  # grid size (max stride)
         self.args.imgsz = check_imgsz(self.args.imgsz, stride=gs, floor=gs, max_dim=1)
@@ -435,7 +435,7 @@ class BaseTrainer:
 
                 # Forward
                 try:
-                    with autocast(self.amp):
+                    with autocast(self.amp, device=self.device.type):
                         batch = self.preprocess_batch(batch)
                         if self.args.compile:
                             # Decouple inference and loss calculations for improved compile performance
@@ -452,14 +452,16 @@ class BaseTrainer:
 
                     # Backward
                     self.scaler.scale(self.loss).backward()
-                except torch.cuda.OutOfMemoryError:
+                except Exception as e:
+                    if not self._is_oom_error(e):
+                        raise
                     if epoch > self.start_epoch or self._oom_retries >= 3 or RANK != -1:
                         raise  # only auto-reduce during first epoch on single GPU, max 3 retries
                     self._oom_retries += 1
                     old_batch = self.batch_size
                     self.args.batch = self.batch_size = max(self.batch_size // 2, 1)
                     LOGGER.warning(
-                        f"CUDA out of memory with batch={old_batch}. "
+                        f"{self.device.type.upper()} out of memory with batch={old_batch}. "
                         f"Reducing to batch={self.batch_size} and retrying ({self._oom_retries}/3)."
                     )
                     batch = loss = preds = None
@@ -590,6 +592,21 @@ class BaseTrainer:
             dataset_size=dataset_size,
         )  # returns batch size
 
+    def _get_grad_scaler(self):
+        """Create a GradScaler, safely disabling NPU AMP when local torch_npu lacks scaler support."""
+        if not TORCH_2_4:
+            return torch.cuda.amp.GradScaler(enabled=self.amp)
+
+        scaler_device = self.device.type if self.amp and self.device.type in {"cuda", "npu"} else "cuda"
+        try:
+            return torch.amp.GradScaler(scaler_device, enabled=self.amp)
+        except Exception as e:
+            if self.device.type == "npu":
+                LOGGER.warning(f"NPU GradScaler is unavailable ({e}); disabling AMP for this training run.")
+                self.amp = False
+                return torch.amp.GradScaler("cuda", enabled=False)
+            raise
+
     def _get_memory(self, fraction=False):
         """Get accelerator memory utilization in GB or as a fraction of total memory."""
         memory, total = 0, 0
@@ -597,6 +614,16 @@ class BaseTrainer:
             memory = torch.mps.driver_allocated_memory()
             if fraction:
                 return __import__("psutil").virtual_memory().percent / 100
+        elif self.device.type == "npu" and hasattr(torch, "npu"):
+            try:
+                memory = torch.npu.memory_reserved(self.device)
+            except TypeError:
+                memory = torch.npu.memory_reserved()
+            if fraction:
+                try:
+                    total = torch.npu.get_device_properties(self.device).total_memory
+                except TypeError:
+                    total = torch.npu.get_device_properties().total_memory
         elif self.device.type != "cpu":
             memory = torch.cuda.memory_reserved()
             if fraction:
@@ -614,8 +641,20 @@ class BaseTrainer:
             torch.mps.empty_cache()
         elif self.device.type == "cpu":
             return
+        elif self.device.type == "npu" and hasattr(torch, "npu"):
+            torch.npu.empty_cache()
         else:
             torch.cuda.empty_cache()
+
+    def _is_oom_error(self, e: Exception) -> bool:
+        """Return True if an exception is an out-of-memory error for the active training device."""
+        if isinstance(e, torch.cuda.OutOfMemoryError):
+            return True
+        if self.device.type == "npu":
+            # TODO: Replace message matching with a torch_npu-specific OOM exception if one is exposed consistently.
+            msg = str(e).lower()
+            return "out of memory" in msg or bool(re.search(r"\b(?:acl\s*)?oom\b", msg))
+        return False
 
     def read_results_csv(self):
         """Read results.csv into a dictionary using polars."""

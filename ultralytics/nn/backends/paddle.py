@@ -26,7 +26,7 @@ class PaddleBackend(BaseBackend):
         Args:
             weight (str | Path): Path to the model directory or .pdiparams file.
         """
-        cuda = isinstance(self.device, torch.device) and torch.cuda.is_available() and self.device.type != "cpu"
+        cuda = isinstance(self.device, torch.device) and torch.cuda.is_available() and self.device.type == "cuda"
         LOGGER.info(f"Loading {weight} for PaddlePaddle inference...")
         if cuda:
             check_requirements("paddlepaddle-gpu>=3.0.0,<3.3.0")

@@ -133,6 +133,25 @@ def get_gpu_info(index):
     return f"{properties.name}, {properties.total_memory / (1 << 20):.0f}MiB"
 
 
+@functools.lru_cache
+def get_npu_info(index=0):
+    """Return a string with system Ascend NPU information."""
+    if not hasattr(torch, "npu"):
+        return None
+    try:
+        name = torch.npu.get_device_name(index)
+    except Exception:
+        try:
+            name = torch.npu.get_device_properties(index).name
+        except Exception:
+            name = "unknown"
+    try:
+        properties = torch.npu.get_device_properties(index)
+        return f"{name}, {properties.total_memory / (1 << 20):.0f}MiB"
+    except Exception:
+        return name
+
+
 def select_device(device="", newline=False, verbose=True):
     """Select the appropriate PyTorch device based on the provided arguments.
 
@@ -172,14 +191,26 @@ def select_device(device="", newline=False, verbose=True):
     if device.startswith("npu"):
         try:
             import torch_npu  # noqa
-        except ImportError:
-            raise ValueError(f"Invalid NPU 'device={device}'. Install 'torch_npu' at https://github.com/Ascend/pytorch")
+        except Exception as e:
+            raise ValueError(
+                f"Invalid NPU 'device={device}'. Failed to import torch_npu: {e}. "
+                "Install a compatible 'torch_npu' from https://github.com/Ascend/pytorch"
+            )
 
-        if not hasattr(torch, "npu") or not torch.npu.is_available():
+        if not hasattr(torch, "npu"):
+            raise ValueError(
+                f"Invalid NPU 'device={device}' requested. torch.npu is unavailable after importing torch_npu."
+            )
+        if not torch.npu.is_available():
             raise ValueError(f"Invalid NPU 'device={device}' requested. Ascend NPU is not available.")
 
         # Parse 'npu' or 'npu:N' (multi-NPU not yet supported)
         suffix = device[3:]
+        if "," in suffix:
+            raise ValueError(
+                f"Invalid NPU 'device={device}' requested. Multi-NPU/DDP is not supported in this version; "
+                "use 'npu' or 'npu:0'."
+            )
         if suffix == "":
             idx = 0
         elif suffix.startswith(":") and suffix[1:].isdigit():
@@ -193,7 +224,7 @@ def select_device(device="", newline=False, verbose=True):
 
         torch.npu.set_device(idx)
         if verbose:
-            LOGGER.info(f"{s}NPU:{idx} ({torch.npu.get_device_name(idx)})\n")
+            LOGGER.info(f"{s}NPU:{idx} ({get_npu_info(idx)})\n")
         return torch.device(f"npu:{idx}")
 
     # Auto-select GPUs
@@ -243,6 +274,27 @@ def select_device(device="", newline=False, verbose=True):
         for i, d in enumerate(devices):
             s += f"{'' if i == 0 else space}CUDA:{d} ({get_gpu_info(i)})\n"  # bytes to MB
         arg = "cuda:0"
+    elif not device:
+        try:
+            import torch_npu  # noqa
+        except Exception:
+            torch_npu = None
+        try:
+            npu_available = bool(torch_npu and hasattr(torch, "npu") and torch.npu.is_available())
+        except Exception:
+            npu_available = False
+        if npu_available:
+            idx = 0
+            torch.npu.set_device(idx)
+            s += f"NPU:{idx} ({get_npu_info(idx)})\n"
+            arg = "npu:0"
+        elif TORCH_2_0 and torch.backends.mps.is_available():
+            # Prefer MPS if available
+            s += f"MPS ({get_cpu_info()})\n"
+            arg = "mps"
+        else:  # revert to CPU
+            s += f"CPU ({get_cpu_info()})\n"
+            arg = "cpu"
     elif mps and TORCH_2_0 and torch.backends.mps.is_available():
         # Prefer MPS if available
         s += f"MPS ({get_cpu_info()})\n"
@@ -258,10 +310,18 @@ def select_device(device="", newline=False, verbose=True):
     return torch.device(arg)
 
 
-def time_sync():
+def time_sync(device=None):
     """Return PyTorch-accurate time."""
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
+    device_type = getattr(device, "type", None)
+    if device_type == "cuda":
+        torch.cuda.synchronize(device)
+    elif device_type == "npu" and hasattr(torch, "npu"):
+        torch.npu.synchronize()
+    elif device is None:
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        if hasattr(torch, "npu") and torch.npu.is_available():
+            torch.npu.synchronize()
     return time.time()
 
 
@@ -777,28 +837,45 @@ def convert_optimizer_state_dict_to_fp16(state_dict):
 
 
 @contextmanager
-def cuda_memory_usage(device=None):
-    """Monitor and manage CUDA memory usage.
+def memory_usage(device=None):
+    """Monitor and manage accelerator memory usage.
 
-    This function checks if CUDA is available and, if so, empties the CUDA cache to free up unused memory. It then
+    This function checks if CUDA or NPU is available and, if so, empties the device cache to free up unused memory. It then
     yields a dictionary containing memory usage information, which can be updated by the caller. Finally, it updates the
-    dictionary with the amount of memory reserved by CUDA on the specified device.
+    dictionary with the amount of memory reserved by the accelerator on the specified device.
 
     Args:
-        device (torch.device, optional): The CUDA device to query memory usage for.
+        device (torch.device, optional): The accelerator device to query memory usage for.
 
     Yields:
         (dict): A dictionary with a key 'memory' initialized to 0, which will be updated with the reserved memory.
     """
-    cuda_info = dict(memory=0)
-    if torch.cuda.is_available():
+    memory_info = dict(memory=0)
+    device_type = getattr(device, "type", None)
+    if (
+        (device_type == "npu" or (device is None and not torch.cuda.is_available()))
+        and hasattr(torch, "npu")
+        and torch.npu.is_available()
+    ):
+        torch.npu.empty_cache()
+        try:
+            yield memory_info
+        finally:
+            try:
+                memory_info["memory"] = torch.npu.memory_reserved(device)
+            except TypeError:
+                memory_info["memory"] = torch.npu.memory_reserved()
+    elif (device_type in {None, "cuda"}) and torch.cuda.is_available():
         torch.cuda.empty_cache()
         try:
-            yield cuda_info
+            yield memory_info
         finally:
-            cuda_info["memory"] = torch.cuda.memory_reserved(device)
+            memory_info["memory"] = torch.cuda.memory_reserved(device)
     else:
-        yield cuda_info
+        yield memory_info
+
+
+cuda_memory_usage = memory_usage  # TODO: remove alias after internal and downstream callers migrate to memory_usage().
 
 
 def profile_ops(input, ops, n=10, device=None, max_num_obj=0):
@@ -834,7 +911,6 @@ def profile_ops(input, ops, n=10, device=None, max_num_obj=0):
         f"{'input':>24s}{'output':>24s}"
     )
     gc.collect()  # attempt to free unused memory
-    torch.cuda.empty_cache()
     for x in input if isinstance(input, list) else [input]:
         x = x.to(device)
         x.requires_grad = True
@@ -850,21 +926,21 @@ def profile_ops(input, ops, n=10, device=None, max_num_obj=0):
             try:
                 mem = 0
                 for _ in range(n):
-                    with cuda_memory_usage(device) as cuda_info:
-                        t[0] = time_sync()
+                    with memory_usage(device) as memory_info:
+                        t[0] = time_sync(device)
                         y = m(x)
-                        t[1] = time_sync()
+                        t[1] = time_sync(device)
                         try:
                             (sum(yi.sum() for yi in y) if isinstance(y, list) else y).sum().backward()
-                            t[2] = time_sync()
+                            t[2] = time_sync(device)
                         except Exception:  # no backward method
                             # print(e)  # for debug
                             t[2] = float("nan")
-                    mem += cuda_info["memory"] / 1e9  # (GB)
+                    mem += memory_info["memory"] / 1e9  # (GB)
                     tf += (t[1] - t[0]) * 1000 / n  # ms per op forward
                     tb += (t[2] - t[1]) * 1000 / n  # ms per op backward
                     if max_num_obj:  # simulate training with predictions per image grid (for AutoBatch)
-                        with cuda_memory_usage(device) as cuda_info:
+                        with memory_usage(device) as memory_info:
                             torch.randn(
                                 x.shape[0],
                                 max_num_obj,
@@ -872,7 +948,7 @@ def profile_ops(input, ops, n=10, device=None, max_num_obj=0):
                                 device=device,
                                 dtype=torch.float32,
                             )
-                        mem += cuda_info["memory"] / 1e9  # (GB)
+                        mem += memory_info["memory"] / 1e9  # (GB)
                 s_in, s_out = (tuple(x.shape) if isinstance(x, torch.Tensor) else "list" for x in (x, y))  # shapes
                 p = sum(x.numel() for x in m.parameters()) if isinstance(m, nn.Module) else 0  # parameters
                 LOGGER.info(f"{p:12}{flops:12.4g}{mem:>14.3f}{tf:14.4g}{tb:14.4g}{s_in!s:>24s}{s_out!s:>24s}")
@@ -882,7 +958,6 @@ def profile_ops(input, ops, n=10, device=None, max_num_obj=0):
                 results.append(None)
             finally:
                 gc.collect()  # attempt to free unused memory
-                torch.cuda.empty_cache()
     return results
 
 
